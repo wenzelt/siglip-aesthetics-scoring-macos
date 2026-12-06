@@ -65,7 +65,6 @@ def print_profile_summary(
         ("Load", [t.load_ms for t in all_timings]),
         ("Preprocess", [t.preprocess_ms for t in all_timings]),
         ("Infer", [t.infer_ms for t in all_timings]),
-        ("Upsert", [t.upsert_ms for t in all_timings]),
         ("Exiftool", [t.exiftool_ms for t in all_timings]),
         ("Xattr", [t.xattr_ms for t in all_timings]),
         ("Total", [t.total_ms for t in all_timings]),
@@ -107,9 +106,7 @@ def print_summary(
         "🖼️  Would score" if summary.dry_run else "🖼️  Scored",
         f"[bold]{summary.scored:>4}[/bold] images",
     )
-    table.add_row(
-        "⏭️  Skipped", f"[dim]{summary.skipped:>4}[/dim] (already in database)"
-    )
+    table.add_row("⏭️  Skipped", f"[dim]{summary.skipped:>4}[/dim] (already rated)")
     if summary.errors:
         where = f" (logged to {log_path})" if log_path else ""
         table.add_row("❌  Errors", f"[red]{summary.errors:>4}[/red]{where}")

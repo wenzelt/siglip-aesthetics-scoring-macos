@@ -327,11 +327,10 @@ def test_timings_total_includes_all_phases():
         load_ms=10,
         preprocess_ms=20,
         infer_ms=500,
-        upsert_ms=2,
         exiftool_ms=50,
         xattr_ms=5,
     )
-    assert abs(t.total_ms - 587.0) < 0.01
+    assert abs(t.total_ms - 585.0) < 0.01
 
 
 # --- load_model shim idempotency ---

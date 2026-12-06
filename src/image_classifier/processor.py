@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-import sqlite3
 import time
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +19,6 @@ from image_classifier.classifier import (
     score_to_rating,
     validate_score,
 )
-from image_classifier.database import make_connection, upsert_failures, upsert_many
 from image_classifier.metadata import read_finder_tags, write_rating, write_score_tag
 
 DEFAULT_WORKERS = min(4, os.cpu_count() or 1)
@@ -29,7 +27,7 @@ DEFAULT_BATCH_SIZE = 8
 
 @dataclass(frozen=True)
 class ScoredImage:
-    """An image that was scored, had its metadata written and was recorded."""
+    """An image that was scored and had its metadata written."""
 
     path: Path
     score: float
@@ -100,12 +98,11 @@ class ImageProcessor:
 
     Work is done in batches.  While one batch is being scored and written, the
     next batch is already being decoded on worker threads; metadata writes
-    (which are subprocess calls) also run on worker threads.  Inference and all
-    SQLite access stay on the thread that iterates ``run()``.
+    (which are subprocess calls) also run on worker threads.  Inference stays on
+    the thread that iterates ``run()``.
 
-    A single bad image never aborts the run: it is reported as a FailedImage
-    and recorded in the failures table.  With ``dry_run`` nothing is written
-    to the images or the database.
+    A single bad image never aborts the run: it is reported as a FailedImage.
+    With ``dry_run`` nothing is written to the images.
     """
 
     def __init__(
@@ -113,8 +110,6 @@ class ImageProcessor:
         model: Any,
         preprocessor: Any,
         device: Any,
-        conn: sqlite3.Connection,
-        db_path: Path,
         *,
         workers: int = DEFAULT_WORKERS,
         batch_size: int = DEFAULT_BATCH_SIZE,
@@ -126,8 +121,6 @@ class ImageProcessor:
         self.model = model
         self.preprocessor = preprocessor
         self.device = device
-        self.conn = conn
-        self.db_path = db_path
         self.workers = workers
         self.batch_size = batch_size
         self.write_finder_tags = write_finder_tags
@@ -250,57 +243,4 @@ class ImageProcessor:
             else:
                 outcomes[index] = ScoredImage(item.path, score, rating, item.timings)
 
-        finished = [outcome for outcome in outcomes if outcome is not None]
-        if not self.dry_run:
-            finished = self._record(finished)
-        yield from finished
-
-    # -- persistence ------------------------------------------------------
-
-    def _with_retry(self, operation: Callable[[sqlite3.Connection], None]) -> None:
-        """Run a database operation, reconnecting once if the connection died."""
-        try:
-            operation(self.conn)
-        except sqlite3.OperationalError:
-            self.conn.close()
-            self.conn = make_connection(self.db_path)
-            operation(self.conn)
-
-    def _record(self, outcomes: list[Outcome]) -> list[Outcome]:
-        """Persist a batch (one transaction for scores, one for failures).
-
-        Metadata is written before the database row, so a failed write never
-        leaves a "processed" row that would make the next run skip the image.
-        If the database itself is unavailable the scored images are reported
-        as failures instead; they simply get scored again next run.
-        """
-        scored = [o for o in outcomes if isinstance(o, ScoredImage)]
-        failed = [o for o in outcomes if isinstance(o, FailedImage)]
-
-        if failed:
-            with contextlib.suppress(sqlite3.Error):  # DB unavailable
-                self._with_retry(
-                    lambda conn: upsert_failures(
-                        ((f.path, f.message) for f in failed), conn
-                    )
-                )
-
-        if not scored:
-            return outcomes
-
-        start = time.perf_counter()
-        try:
-            self._with_retry(
-                lambda conn: upsert_many(
-                    ((s.path, s.score, s.rating) for s in scored), conn
-                )
-            )
-        except sqlite3.Error as exc:
-            return [
-                FailedImage(o.path, exc) if isinstance(o, ScoredImage) else o
-                for o in outcomes
-            ]
-        share = _ms_since(start) / len(scored)
-        for s in scored:
-            s.timings.upsert_ms = share
-        return outcomes
+        yield from [outcome for outcome in outcomes if outcome is not None]

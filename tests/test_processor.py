@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 import image_classifier.processor as processor_module
-from image_classifier.database import make_connection
 from image_classifier.metadata import MetadataError
 from image_classifier.processor import (
     FailedImage,
@@ -58,25 +55,16 @@ def writes(monkeypatch):
 
 
 @pytest.fixture
-def make_processor(conn, fake_model, fake_preprocessor):
+def make_processor(fake_model, fake_preprocessor):
     def build(**overrides):
         kwargs = dict(
-            model=fake_model,
-            preprocessor=fake_preprocessor,
-            device=CPU,
-            conn=conn,
-            db_path=Path(":memory:"),
             workers=2,
             batch_size=4,
             write_finder_tags=False,
         )
         kwargs.update(overrides)
-        model = kwargs.pop("model")
-        preprocessor = kwargs.pop("preprocessor")
-        device = kwargs.pop("device")
-        conn_ = kwargs.pop("conn")
-        db_path = kwargs.pop("db_path")
-        return ImageProcessor(model, preprocessor, device, conn_, db_path, **kwargs)
+        model = kwargs.pop("model", fake_model)
+        return ImageProcessor(model, fake_preprocessor, CPU, **kwargs)
 
     return build
 
@@ -88,22 +76,10 @@ def library(tmp_path, levels):
     return paths
 
 
-def db_ratings(conn):
-    return {
-        Path(r["path"]).name: r["rating"] for r in conn.execute("SELECT * FROM images")
-    }
-
-
-def db_failures(conn):
-    return {
-        Path(r["path"]).name: r["error"] for r in conn.execute("SELECT * FROM failures")
-    }
-
-
 # --- happy path ---
 
 
-def test_run_scores_writes_metadata_and_records(tmp_path, conn, writes, make_processor):
+def test_run_scores_and_writes_metadata(tmp_path, writes, make_processor):
     paths = library(tmp_path, [DARK, MID, BRIGHT])
 
     outcomes = list(make_processor().run(paths))
@@ -112,7 +88,6 @@ def test_run_scores_writes_metadata_and_records(tmp_path, conn, writes, make_pro
     assert [o.rating for o in outcomes] == [1, 3, 5]
     assert outcomes[2].score == pytest.approx(9.2, abs=0.1)
     assert writes.ratings == {"img00.jpg": 1, "img01.jpg": 3, "img02.jpg": 5}
-    assert db_ratings(conn) == writes.ratings
 
 
 def test_run_yields_outcomes_in_input_order(tmp_path, writes, make_processor):
@@ -150,21 +125,15 @@ def test_run_populates_every_timing_phase(tmp_path, writes, make_processor):
         assert t.preprocess_ms > 0
         assert t.infer_ms > 0
         assert t.exiftool_ms >= 9  # slept 10 ms; allow for timer granularity
-        assert t.upsert_ms >= 0
         assert t.total_ms == pytest.approx(
-            t.load_ms
-            + t.preprocess_ms
-            + t.infer_ms
-            + t.upsert_ms
-            + t.exiftool_ms
-            + t.xattr_ms
+            t.load_ms + t.preprocess_ms + t.infer_ms + t.exiftool_ms + t.xattr_ms
         )
 
 
 # --- failures stay local ---
 
 
-def test_unreadable_image_fails_alone(tmp_path, conn, writes, make_processor):
+def test_unreadable_image_fails_alone(tmp_path, writes, make_processor):
     paths = library(tmp_path, [MID, MID, MID])
     paths[1].write_bytes(b"corrupt")
 
@@ -173,9 +142,7 @@ def test_unreadable_image_fails_alone(tmp_path, conn, writes, make_processor):
     assert [type(o) for o in outcomes] == [ScoredImage, FailedImage, ScoredImage]
     assert outcomes[1].path == paths[1]
     assert outcomes[1].message.startswith("ClassifierError")
-    assert set(db_ratings(conn)) == {"img00.jpg", "img02.jpg"}
-    assert set(db_failures(conn)) == {"img01.jpg"}
-    assert "ClassifierError" in db_failures(conn)["img01.jpg"]
+    assert set(writes.ratings) == {"img00.jpg", "img02.jpg"}
 
 
 def test_missing_image_fails_alone(tmp_path, writes, make_processor):
@@ -188,11 +155,9 @@ def test_missing_image_fails_alone(tmp_path, writes, make_processor):
     assert isinstance(outcomes[1], ScoredImage)
 
 
-def test_failed_metadata_write_leaves_no_processed_row(
-    tmp_path, conn, writes, make_processor
+def test_failed_metadata_write_is_reported_and_leaves_no_rating(
+    tmp_path, writes, make_processor
 ):
-    """The key invariant: an image is only recorded once its metadata was written,
-    so a failure can never cause the next run to skip an image that was not rated."""
     paths = library(tmp_path, [MID, MID, MID])
     writes.fail_for = {"img01.jpg"}
 
@@ -200,23 +165,7 @@ def test_failed_metadata_write_leaves_no_processed_row(
 
     assert [type(o) for o in outcomes] == [ScoredImage, FailedImage, ScoredImage]
     assert isinstance(outcomes[1].error, MetadataError)
-    assert set(db_ratings(conn)) == {"img00.jpg", "img02.jpg"}
-    assert "MetadataError" in db_failures(conn)["img01.jpg"]
-
-
-def test_a_later_success_clears_the_earlier_failure(
-    tmp_path, conn, writes, make_processor
-):
-    paths = library(tmp_path, [MID])
-    writes.fail_for = {"img00.jpg"}
-    list(make_processor().run(paths))
-    assert set(db_failures(conn)) == {"img00.jpg"}
-
-    writes.fail_for = set()
-    list(make_processor().run(paths))
-
-    assert db_failures(conn) == {}
-    assert set(db_ratings(conn)) == {"img00.jpg"}
+    assert "img01.jpg" not in writes.ratings  # so the next run retries it
 
 
 def test_batch_failure_falls_back_to_scoring_one_by_one(
@@ -252,7 +201,7 @@ def test_one_bad_tensor_does_not_sink_its_batch(tmp_path, writes, make_processor
     assert "white image" in outcomes[1].message
 
 
-def test_non_finite_score_fails_that_image_only(tmp_path, conn, writes, make_processor):
+def test_non_finite_score_fails_that_image_only(tmp_path, writes, make_processor):
     class NanForWhite(FakeModel):
         def __call__(self, pixel_values):
             out = super().__call__(pixel_values)
@@ -267,7 +216,6 @@ def test_non_finite_score_fails_that_image_only(tmp_path, conn, writes, make_pro
     assert [type(o) for o in outcomes] == [ScoredImage, FailedImage, ScoredImage]
     assert "non-finite" in outcomes[1].message
     assert "img01.jpg" not in writes.ratings  # NaN never became a 5-star rating
-    assert set(db_ratings(conn)) == {"img00.jpg", "img02.jpg"}
 
 
 # --- mtime ---
@@ -335,47 +283,34 @@ def test_finder_tags_are_skipped_when_disabled(tmp_path, writes, make_processor)
 # --- dry run ---
 
 
-def test_dry_run_scores_but_writes_nothing(tmp_path, conn, writes, make_processor):
+def test_dry_run_scores_but_writes_nothing(tmp_path, writes, make_processor):
     paths = library(tmp_path, [DARK, BRIGHT])
 
     outcomes = list(make_processor(dry_run=True, write_finder_tags=True).run(paths))
 
     assert [o.rating for o in outcomes] == [1, 5]
     assert writes.order == []
-    assert db_ratings(conn) == {}
-    assert db_failures(conn) == {}
 
 
-def test_dry_run_still_reports_unreadable_images(
-    tmp_path, conn, writes, make_processor
-):
+def test_dry_run_still_reports_unreadable_images(tmp_path, writes, make_processor):
     path = library(tmp_path, [MID])[0]
     path.write_bytes(b"corrupt")
 
     outcomes = list(make_processor(dry_run=True).run([path]))
 
     assert isinstance(outcomes[0], FailedImage)
-    assert db_failures(conn) == {}
 
 
 # --- threads ---
 
 
-def test_metadata_is_written_on_worker_threads_but_the_database_on_the_caller(
+def test_metadata_is_written_on_worker_threads_not_the_caller(
     tmp_path, writes, make_processor
 ):
     paths = library(tmp_path, [MID] * 4)
-    db_threads = set()
-    real_upsert_many = processor_module.upsert_many
 
-    def spy(rows, conn):
-        db_threads.add(threading.current_thread())
-        return real_upsert_many(rows, conn)
+    list(make_processor().run(paths))
 
-    with patch.object(processor_module, "upsert_many", spy):
-        list(make_processor().run(paths))
-
-    assert db_threads == {threading.current_thread()}
     assert threading.current_thread().name not in writes.threads
     assert all(name.startswith("write") for name in writes.threads)
 
@@ -391,80 +326,11 @@ def test_metadata_writes_actually_run_in_parallel(tmp_path, writes, make_process
     assert elapsed < 4 * 0.15 * 0.75  # well under the serial time
 
 
-# --- the database ---
-
-
-def test_dead_connection_is_replaced_and_the_batch_retried(
-    tmp_path, writes, make_processor
-):
-    paths = library(tmp_path, [MID, MID])
-    old_conn = MagicMock(spec=sqlite3.Connection)
-    fresh = make_connection(":memory:")
-    real_upsert_many = processor_module.upsert_many
-    attempts = []
-
-    def flaky_upsert_many(rows, conn):
-        attempts.append(conn)
-        if conn is old_conn:
-            raise sqlite3.OperationalError("database is locked")
-        return real_upsert_many(rows, conn)
-
-    processor = make_processor(conn=old_conn)
-    with (
-        patch.object(processor_module, "upsert_many", flaky_upsert_many),
-        patch.object(processor_module, "make_connection", return_value=fresh) as remake,
-    ):
-        outcomes = list(processor.run(paths))
-
-    assert all(isinstance(o, ScoredImage) for o in outcomes)
-    remake.assert_called_once()
-    old_conn.close.assert_called_once()
-    assert attempts == [old_conn, fresh]
-    assert processor.conn is fresh
-    assert set(db_ratings(fresh)) == {"img00.jpg", "img01.jpg"}
-    fresh.close()
-
-
-def test_unavailable_database_reports_scored_images_as_failed(
-    tmp_path, writes, make_processor
-):
-    """Metadata is already written but unrecorded, so they will simply be redone."""
-    paths = library(tmp_path, [MID, MID])
-
-    def always_locked(rows, conn):
-        raise sqlite3.OperationalError("database is locked")
-
-    processor = make_processor()
-    with patch.object(processor_module, "upsert_many", always_locked):
-        outcomes = list(processor.run(paths))
-    processor.conn.close()  # the retry swapped in a connection of its own
-
-    assert all(isinstance(o, FailedImage) for o in outcomes)
-    assert all("database is locked" in o.message for o in outcomes)
-
-
-def test_failure_records_are_best_effort_when_the_database_is_down(
-    tmp_path, writes, make_processor
-):
-    path = library(tmp_path, [MID])[0]
-    path.write_bytes(b"corrupt")
-
-    def always_locked(rows, conn):
-        raise sqlite3.OperationalError("database is locked")
-
-    processor = make_processor()
-    with patch.object(processor_module, "upsert_failures", always_locked):
-        outcomes = list(processor.run([path]))  # must not raise
-    processor.conn.close()  # the retry swapped in a connection of its own
-
-    assert isinstance(outcomes[0], FailedImage)
-
-
 # --- lifecycle ---
 
 
 def test_closing_the_run_early_stops_further_work(
-    tmp_path, conn, writes, fake_model, make_processor
+    tmp_path, writes, fake_model, make_processor
 ):
     """What happens on Ctrl+C: finished batches are kept, nothing more is started."""
     paths = library(tmp_path, [MID] * 6)
@@ -475,7 +341,7 @@ def test_closing_the_run_early_stops_further_work(
 
     assert isinstance(first, ScoredImage)
     assert fake_model.batch_sizes == [1]
-    assert set(db_ratings(conn)) == {"img00.jpg"}
+    assert set(writes.ratings) == {"img00.jpg"}
 
 
 @pytest.mark.parametrize("bad", [{"workers": 0}, {"batch_size": 0}, {"workers": -1}])

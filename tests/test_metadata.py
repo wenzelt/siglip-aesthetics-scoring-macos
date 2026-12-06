@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import subprocess
@@ -8,11 +9,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from image_classifier.metadata import (
+    _RATING_READ_BATCH,
     MetadataError,
     _is_score_tag,
     check_exiftool,
     finder_tags_supported,
     read_finder_tags,
+    read_ratings,
     write_rating,
     write_score_tag,
 )
@@ -464,3 +467,103 @@ def test_write_rating_cleans_up_temp_copy_on_failure(tmp_path):
         with pytest.raises(MetadataError):
             write_rating(jpeg, 4)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_2.HEIC"]
+
+
+# --- read_ratings: the XMP rating stored in each file ---
+
+
+def _exiftool_json(sources_with_rating: dict[str, int | None]) -> str:
+    entries = []
+    for source, rating in sources_with_rating.items():
+        entry: dict[str, object] = {"SourceFile": source}
+        if rating is not None:
+            entry["Rating"] = rating
+        entries.append(entry)
+    return json.dumps(entries)
+
+
+def _completed(stdout: str, returncode: int = 0, stderr: str = "") -> MagicMock:
+    result = MagicMock()
+    result.returncode = returncode
+    result.stdout = stdout
+    result.stderr = stderr
+    return result
+
+
+def test_read_ratings_maps_each_rated_file_to_its_rating(tmp_path):
+    rated, plain = tmp_path / "rated.jpg", tmp_path / "plain.jpg"
+    stdout = _exiftool_json({str(rated): 4, str(plain): None})
+    with patch(
+        "image_classifier.metadata.subprocess.run", return_value=_completed(stdout)
+    ):
+        assert read_ratings([rated, plain]) == {rated: 4}
+
+
+def test_read_ratings_asks_exiftool_for_json_and_only_the_rating_tag(tmp_path):
+    img = tmp_path / "photo.jpg"
+    with patch(
+        "image_classifier.metadata.subprocess.run",
+        return_value=_completed(_exiftool_json({str(img): None})),
+    ) as mock_run:
+        read_ratings([img])
+    args = mock_run.call_args[0][0]
+    assert args[0] == "exiftool"
+    assert "-j" in args
+    assert "-XMP:Rating" in args
+    assert str(img) in args
+
+
+def test_read_ratings_with_no_files_never_runs_exiftool():
+    with patch("image_classifier.metadata.subprocess.run") as mock_run:
+        assert read_ratings([]) == {}
+    mock_run.assert_not_called()
+
+
+def test_read_ratings_batches_large_folders(tmp_path):
+    paths = [tmp_path / f"{i}.jpg" for i in range(_RATING_READ_BATCH * 2 + 1)]
+    with patch(
+        "image_classifier.metadata.subprocess.run",
+        return_value=_completed("[]"),
+    ) as mock_run:
+        read_ratings(paths)
+    assert mock_run.call_count == 3
+
+
+def test_read_ratings_keeps_results_when_exiftool_reports_an_unreadable_file(tmp_path):
+    # exiftool exits 1 when a file is missing but still reports the others.
+    rated = tmp_path / "rated.jpg"
+    missing = tmp_path / "gone.jpg"
+    stdout = _exiftool_json({str(rated): 3})
+    with patch(
+        "image_classifier.metadata.subprocess.run",
+        return_value=_completed(stdout, returncode=1, stderr="File not found"),
+    ):
+        assert read_ratings([rated, missing]) == {rated: 3}
+
+
+def test_read_ratings_raises_when_exiftool_produces_no_output(tmp_path):
+    img = tmp_path / "photo.jpg"
+    with patch(
+        "image_classifier.metadata.subprocess.run",
+        return_value=_completed("", returncode=2, stderr="boom"),
+    ):
+        with pytest.raises(MetadataError):
+            read_ratings([img])
+
+
+def test_read_ratings_raises_on_unparseable_output(tmp_path):
+    with patch(
+        "image_classifier.metadata.subprocess.run",
+        return_value=_completed("not json"),
+    ):
+        with pytest.raises(MetadataError):
+            read_ratings([tmp_path / "photo.jpg"])
+
+
+def test_read_ratings_turns_a_hang_into_metadata_error(tmp_path):
+    with patch(
+        "image_classifier.metadata.subprocess.run",
+        side_effect=subprocess.TimeoutExpired("exiftool", 30),
+    ):
+        with pytest.raises(MetadataError):
+            read_ratings([tmp_path / "photo.jpg"])
