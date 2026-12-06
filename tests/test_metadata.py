@@ -430,3 +430,37 @@ def test_is_score_tag_recognises_legacy_star_tags():
 def test_is_score_tag_leaves_user_tags_alone():
     for tag in ("vacation", "2023", "v1.2.3", "Red\n6", "7.55", "a7.3"):
         assert _is_score_tag(tag) is False, tag
+
+
+def test_write_rating_handles_jpeg_data_with_heic_extension(tmp_path):
+    """Photos exports often name JPEG data *.HEIC; exiftool refuses those."""
+    jpeg = tmp_path / "IMG_1.HEIC"
+    jpeg.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+    seen: list[str] = []
+
+    def fake_run(args, what):
+        target = args[-1]
+        seen.append(target)
+        assert target.endswith(".jpg")
+        with open(target, "ab") as fh:
+            fh.write(b"XMP")
+        return MagicMock(returncode=0, stderr="")
+
+    with patch("image_classifier.metadata._run", side_effect=fake_run):
+        write_rating(jpeg, 4)
+
+    assert len(seen) == 1
+    assert jpeg.read_bytes().endswith(b"XMP")  # original replaced in place
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_1.HEIC"]  # no temp left
+
+
+def test_write_rating_cleans_up_temp_copy_on_failure(tmp_path):
+    jpeg = tmp_path / "IMG_2.HEIC"
+    jpeg.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+    with patch(
+        "image_classifier.metadata._run",
+        return_value=MagicMock(returncode=1, stderr="boom"),
+    ):
+        with pytest.raises(MetadataError):
+            write_rating(jpeg, 4)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_2.HEIC"]

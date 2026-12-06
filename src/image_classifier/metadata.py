@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import plistlib
 import re
 import shutil
@@ -46,14 +47,62 @@ def _run(args: list[str], what: str) -> subprocess.CompletedProcess[str]:
         raise MetadataError(f"{what} could not be run: {exc}") from exc
 
 
-def write_rating(path: Path, rating: int) -> None:
-    """Write XMP:Rating to the image file via exiftool."""
+# Leading bytes -> the extension exiftool expects for that real content.
+_MAGIC_EXTENSIONS: tuple[tuple[bytes, str], ...] = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+)
+_JPEG_ALIASES = frozenset({".jpg", ".jpeg"})
+
+
+def _true_extension(path: Path) -> str | None:
+    """Return the extension matching the file's real content if it differs.
+
+    Photos exports commonly name JPEG data ``*.HEIC``; exiftool refuses to
+    write such files ("Not a valid HEIC").  Returns None when the name is fine.
+    """
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return None
+    suffix = path.suffix.lower()
+    for magic, ext in _MAGIC_EXTENSIONS:
+        if head.startswith(magic):
+            same = suffix == ext or (ext == ".jpg" and suffix in _JPEG_ALIASES)
+            return None if same else ext
+    return None
+
+
+def _exiftool_write_rating(target: Path, rating: int) -> None:
     result = _run(
-        ["exiftool", f"-XMP:Rating={rating}", "-overwrite_original", str(path)],
+        ["exiftool", f"-XMP:Rating={rating}", "-overwrite_original", str(target)],
         "exiftool",
     )
     if result.returncode != 0:
-        raise MetadataError(f"exiftool failed for {path}: {result.stderr.strip()}")
+        raise MetadataError(f"exiftool failed for {target}: {result.stderr.strip()}")
+
+
+def write_rating(path: Path, rating: int) -> None:
+    """Write XMP:Rating to the image file via exiftool.
+
+    If the content does not match the extension (e.g. JPEG data in a .HEIC
+    file), the rating is written to a temporary copy with the right extension,
+    which then replaces the original, so the filename is unchanged.
+    """
+    true_ext = _true_extension(path)
+    if true_ext is None:
+        _exiftool_write_rating(path, rating)
+        return
+    temp = path.with_name(f".{path.stem}.rating-tmp{true_ext}")
+    try:
+        shutil.copyfile(path, temp)
+        _exiftool_write_rating(temp, rating)
+        os.replace(temp, path)
+    except MetadataError as exc:
+        raise MetadataError(str(exc).replace(str(temp), str(path))) from exc
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read_finder_tags(path: Path) -> list[str]:
