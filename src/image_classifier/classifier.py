@@ -95,6 +95,11 @@ def get_device() -> torch.device:
     return torch.device("cpu")
 
 
+# Precision the model runs in. float16 is faster than bfloat16 on Apple GPUs and
+# its scores sit closer to float32. Change it before calling load_model().
+MODEL_DTYPE = torch.float16
+
+
 def load_model(device: torch.device) -> tuple[Any, Any]:
     """Load the aesthetic predictor model and preprocessor.
 
@@ -132,7 +137,7 @@ def load_model(device: torch.device) -> tuple[Any, Any]:
         low_cpu_mem_usage=True,
         trust_remote_code=True,
     )
-    model = model.to(torch.bfloat16).to(device)
+    model = model.to(MODEL_DTYPE).to(device)
     return model, preprocessor
 
 
@@ -193,7 +198,7 @@ def score_batch(
     pixel_values: Sequence[torch.Tensor], model: Any, device: torch.device
 ) -> list[float]:
     """Score preprocessed images in a single forward pass, one score per image."""
-    batch = torch.stack(list(pixel_values)).to(torch.bfloat16).to(device)
+    batch = torch.stack(list(pixel_values)).to(MODEL_DTYPE).to(device)
     with torch.inference_mode():
         logits = model(batch).logits
     scores = logits.float().cpu().numpy().reshape(-1)

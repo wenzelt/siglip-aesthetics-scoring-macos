@@ -12,6 +12,7 @@ import torch
 from PIL import Image, UnidentifiedImageError
 
 from image_classifier.classifier import (
+    MODEL_DTYPE,
     RATING_BANDS,
     SUPPORTED_EXTENSIONS,
     ClassifierError,
@@ -258,7 +259,7 @@ def test_score_batch_rejects_a_model_returning_the_wrong_number_of_scores():
         score_batch([torch.zeros(3, 4, 4)] * 3, model, CPU)
 
 
-def test_score_batch_runs_the_model_in_bfloat16():
+def test_score_batch_runs_the_model_in_model_dtype():
     model = FakeModel()
     seen = []
     original = model.__call__
@@ -268,7 +269,7 @@ def test_score_batch_runs_the_model_in_bfloat16():
         return original(pixel_values)
 
     score_batch([torch.zeros(3, 4, 4)], spy, CPU)
-    assert seen == [torch.bfloat16]
+    assert seen == [MODEL_DTYPE]
 
 
 # --- score_image ---
@@ -421,7 +422,7 @@ def test_load_model_shim_unwraps_a_full_siglip_config(monkeypatch):
     assert received == [full.vision_config, already_vision]
 
 
-def test_load_model_returns_the_model_in_bfloat16_on_the_device(monkeypatch):
+def test_load_model_returns_the_model_in_model_dtype_on_the_device(monkeypatch):
     model = MagicMock()
     model.to.return_value = model
     fake_ap = MagicMock()
@@ -441,7 +442,7 @@ def test_load_model_returns_the_model_in_bfloat16_on_the_device(monkeypatch):
     result_model, result_preprocessor = load_model(device)
 
     assert result_model is model and result_preprocessor == "preprocessor"
-    assert [c.args[0] for c in model.to.call_args_list] == [torch.bfloat16, device]
+    assert [c.args[0] for c in model.to.call_args_list] == [MODEL_DTYPE, device]
 
 
 # --- HEIC support ---
