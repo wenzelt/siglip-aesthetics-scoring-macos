@@ -19,9 +19,9 @@
 - **Finder Integration**: Beyond metadata, it applies native macOS Finder tags (e.g., "7.4") and standard XMP Star Ratings.
 - **Built for Scale**:
   - **Parallel pipeline**: Images are decoded and metadata is written on worker threads while the model scores batches, so the GPU is not left waiting on disk and `exiftool`.
-  - **SQLite Caching**: Skips already-scored images. When everything is already scored, the run finishes instantly without loading the model.
+  - **Resumable**: Skips images that already carry an XMP star rating, read straight from the files. When everything is rated, the run finishes instantly without loading the model.
   - **Recursive Scanning**: Process entire folder hierarchies in one go.
-  - **Safe resume**: An image is recorded in SQLite only *after* its metadata has been written, so a failure can never cause an unrated photo to be skipped, and an interrupted run (Ctrl+C) simply picks up where it left off.
+  - **Safe resume**: The rating is the record. An image is only skipped once its rating is in the file, so a failure can never cause an unrated photo to be skipped, and an interrupted run (Ctrl+C) simply picks up where it left off.
 - **Robust & Reliable**: Handles truncated JPEGs, unusual colorspaces and EXIF orientation (portrait phone photos are scored upright), and provides a detailed failure log for unreadable files. One bad file never stops a run.
 - **Safe by Default**: `--dry-run` previews scores without touching a single file; file modification times are preserved; Photos library bundles are never entered.
 - **Performance Profiling**: Use the `--profile` flag to see exactly where your time goes (Load vs. Inference vs. Writing).
@@ -39,14 +39,12 @@ graph TD
     E --> F[Write metadata]
     F --> G[XMP:Rating Stars]
     F --> H[Finder xattr Tags]
-    G --> I[SQLite Cache]
-    H --> I
 ```
 
 1. **Scan**: Identifies all supported images (`.jpg`, `.jpeg`, `.png`, `.tiff`, `.webp`, `.heic`), skipping hidden files and folders.
 2. **Score**: Decodes images on worker threads, then runs them through the SigLIP model in batches on your GPU/CPU.
 3. **Tag**: Updates the file's metadata using `exiftool` (XMP rating) and, on macOS, `xattr` (Finder tag). Your existing Finder tags are preserved.
-4. **Persist**: Only once the metadata is written, saves the raw score and timestamp to a local SQLite database.
+4. **Resume**: The next run reads each file's XMP rating and skips any that already have one. There is no separate database.
 
 ---
 
@@ -93,7 +91,7 @@ The first scoring run downloads the model (~1.5 GB) to `~/.cache/huggingface`.
 > **Heads up: this tool modifies your image files in place** (it embeds an XMP rating). Keep a backup of anything irreplaceable, and consider a `--dry-run` first.
 
 ### Basic Scoring
-Score a single folder (skips images already in the database):
+Score a single folder (skips images that already have a rating):
 ```bash
 uv run classify ~/Pictures/Vacation
 ```
@@ -118,12 +116,11 @@ uv run classify ~/Pictures --profile
 | Option | Description |
 | :--- | :--- |
 | `--recursive` | Scan subdirectories recursively. |
-| `--force` | Re-score images that are already in the database. |
-| `--dry-run` | Score and report, but write nothing: no image files, no database rows. |
+| `--force` | Re-score images that already have a rating. |
+| `--dry-run` | Score and report, but write nothing: no image files are changed. |
 | `--no-finder-tags` | Write only the XMP star rating, not the macOS Finder score tag. |
 | `--workers N` | Threads used to decode images and write metadata (default: up to 4). |
 | `--batch-size N` | Images scored per model call (default: 8). Lower it if you run out of memory. |
-| `--db PATH` | SQLite cache location (default: `~/.local/share/image-classifier/classify.db`). |
 | `--profile` | Print per-phase timings and wall-clock throughput. |
 | `--version` | Print the version and exit. |
 
@@ -162,9 +159,8 @@ The defaults are a good start. If `--profile` shows `Exiftool` dominating, raise
 
 - `src/image_classifier/`
   - `classifier.py`: Model loading, image decoding and SigLIP inference logic.
-  - `processor.py`: The parallel scoring pipeline (decode, batch inference, metadata writes, persistence).
-  - `metadata.py`: `exiftool` and `xattr` bridge.
-  - `database.py`: SQLite persistence layer.
+  - `processor.py`: The parallel scoring pipeline (decode, batch inference, metadata writes).
+  - `metadata.py`: `exiftool` and `xattr` bridge; reads existing ratings to decide what to skip.
   - `scanner.py`: Efficient file system crawler.
   - `report.py`: Rich terminal summaries and tables.
   - `logging_utils.py`: Rotating error log.
@@ -190,7 +186,7 @@ The test suite stubs the model, so it needs no GPU or download. The integration 
 ## Data & Privacy
 
 All processing is **100% local**. No images are ever uploaded to the cloud (the only network access is the one-time model download).
-- **Database**: `~/.local/share/image-classifier/classify.db` (override with `--db`)
+- **Database**: none. The XMP ratings in your files are the only record of what has been scored.
 - **Logs**: `~/.local/share/image-classifier/classify.log` (rotated automatically)
 
 The model is loaded with `trust_remote_code=True`, as required by the upstream checkpoint.

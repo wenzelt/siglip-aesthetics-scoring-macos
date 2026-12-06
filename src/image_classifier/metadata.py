@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 _SUBPROCESS_TIMEOUT = 30
+# Files per exiftool call when reading ratings: keeps the command line short.
+_RATING_READ_BATCH = 200
 _FINDER_TAGS_ATTR = "com.apple.metadata:_kMDItemUserTags"
 # One decimal place, optionally negative: the model can stray a little outside 1-10.
 _SCORE_TAG_RE = re.compile(r"^-?\d{1,2}\.\d$")
@@ -103,6 +107,39 @@ def write_rating(path: Path, rating: int) -> None:
         raise MetadataError(str(exc).replace(str(temp), str(path))) from exc
     finally:
         temp.unlink(missing_ok=True)
+
+
+def read_ratings(paths: Sequence[Path]) -> dict[Path, int]:
+    """Return {path: XMP rating} for each path whose file carries a rating.
+
+    Read straight from the files via exiftool, in batches, so the app needs no
+    database of its own to know what has already been scored.
+    """
+    ratings: dict[Path, int] = {}
+    for start in range(0, len(paths), _RATING_READ_BATCH):
+        ratings.update(_read_ratings_batch(paths[start : start + _RATING_READ_BATCH]))
+    return ratings
+
+
+def _read_ratings_batch(batch: Sequence[Path]) -> dict[Path, int]:
+    by_source = {str(p): p for p in batch}
+    result = _run(["exiftool", "-j", "-XMP:Rating", *by_source], "exiftool")
+    # exiftool exits non-zero when some files are unreadable but still reports
+    # the rest, so only treat missing or unparseable output as a failure.
+    if not result.stdout.strip():
+        raise MetadataError(
+            f"exiftool produced no output (exit {result.returncode}): "
+            f"{result.stderr.strip()}"
+        )
+    try:
+        entries = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise MetadataError(f"exiftool returned unreadable output: {exc}") from exc
+    return {
+        by_source[entry["SourceFile"]]: int(entry["Rating"])
+        for entry in entries
+        if "Rating" in entry and entry.get("SourceFile") in by_source
+    }
 
 
 def read_finder_tags(path: Path) -> list[str]:

@@ -7,10 +7,8 @@ These are skipped when exiftool is not installed.
 from __future__ import annotations
 
 import os
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -64,7 +62,7 @@ def build_library(root: Path) -> Path:
     return folder
 
 
-def run_cli(folder: Path, db: Path, *flags: str) -> SimpleNamespace:
+def run_cli(folder: Path, *flags: str) -> SimpleNamespace:
     """Run the real CLI with a stub model; returns exit code, model and whether it loaded."""
     model = FakeModel()
     with (
@@ -75,15 +73,17 @@ def run_cli(folder: Path, db: Path, *flags: str) -> SimpleNamespace:
             return_value=(model, FakePreprocessor()),
         ) as load,
     ):
-        code = main([str(folder), "--db", str(db), *flags])
+        code = main([str(folder), *flags])
     return SimpleNamespace(code=code, model=model, model_loaded=load.called)
 
 
-def db_rows(db: Path) -> dict[str, int]:
-    with closing(sqlite3.connect(db)) as conn:
-        return {
-            Path(p).name: r for p, r in conn.execute("SELECT path, rating FROM images")
-        }
+def rated_on_disk(folder: Path) -> dict[str, int]:
+    """{file name: star rating} for every file in folder that carries one."""
+    ratings = {}
+    for path in folder.iterdir():
+        if path.is_file() and read_rating(path):
+            ratings[path.name] = int(read_rating(path))
+    return ratings
 
 
 # --- exiftool really can write every supported format ---
@@ -108,14 +108,15 @@ def test_write_rating_reports_exiftool_errors_for_unwritable_files(tmp_path):
 
 def test_cli_scores_rates_and_records_a_mixed_library(tmp_path):
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
 
-    result = run_cli(folder, db, "--no-finder-tags")
+    result = run_cli(folder, "--no-finder-tags")
 
     assert result.code == 0
     for name, (_, expected) in LIBRARY.items():
         assert read_rating(folder / name) == str(expected), name
-    assert db_rows(db) == {name: stars for name, (_, stars) in LIBRARY.items()}
+    assert rated_on_disk(folder) == {
+        name: stars for name, (_, stars) in LIBRARY.items()
+    }
     # Only the five real images reached the model: no BMP, hidden file, bundle or corrupt file.
     assert sum(result.model.batch_sizes) == len(LIBRARY)
 
@@ -123,30 +124,27 @@ def test_cli_scores_rates_and_records_a_mixed_library(tmp_path):
 def test_cli_preserves_modification_times_and_leaves_no_backups(tmp_path):
     folder = build_library(tmp_path)
 
-    run_cli(folder, tmp_path / "t.db", "--no-finder-tags")
+    run_cli(folder, "--no-finder-tags")
 
     for name in LIBRARY:
         assert (folder / name).stat().st_mtime_ns == PAST_NS, name
     assert not list(folder.glob("*_original"))
 
 
-def test_cli_records_corrupt_files_as_failures_without_aborting(tmp_path):
+def test_cli_leaves_corrupt_files_unrated_without_aborting(tmp_path):
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
 
-    result = run_cli(folder, db, "--no-finder-tags")
+    result = run_cli(folder, "--no-finder-tags")
 
     assert result.code == 0
-    with closing(sqlite3.connect(db)) as conn:
-        failures = [Path(p).name for (p,) in conn.execute("SELECT path FROM failures")]
-    assert failures == ["corrupt.jpg"]
-    assert "corrupt.jpg" not in db_rows(db)
+    assert "corrupt.jpg" not in rated_on_disk(folder)
+    assert result.model.batch_sizes  # the good images were still scored
 
 
 def test_cli_never_touches_photo_library_bundles_or_unsupported_files(tmp_path):
     folder = build_library(tmp_path)
 
-    run_cli(folder, tmp_path / "t.db", "--recursive", "--no-finder-tags")
+    run_cli(folder, "--recursive", "--no-finder-tags")
 
     assert read_rating(folder / "Vault.photoslibrary" / "inside.jpg") == ""
     assert read_rating(folder / ".hidden.jpg") == ""
@@ -154,7 +152,7 @@ def test_cli_never_touches_photo_library_bundles_or_unsupported_files(tmp_path):
 
 def test_cli_refuses_to_run_on_a_photo_library_bundle_itself(tmp_path):
     folder = build_library(tmp_path)
-    result = run_cli(folder / "Vault.photoslibrary", tmp_path / "t.db")
+    result = run_cli(folder / "Vault.photoslibrary")
     assert result.code == 1
     assert result.model_loaded is False
     assert read_rating(folder / "Vault.photoslibrary" / "inside.jpg") == ""
@@ -162,24 +160,40 @@ def test_cli_refuses_to_run_on_a_photo_library_bundle_itself(tmp_path):
 
 def test_cli_second_run_skips_everything_and_never_loads_the_model(tmp_path):
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
-    run_cli(folder, db, "--no-finder-tags")
+    run_cli(folder, "--no-finder-tags")
     # Remove the one permanently-failing file so nothing is left to retry.
     (folder / "corrupt.jpg").unlink()
 
-    result = run_cli(folder, db, "--no-finder-tags")
+    result = run_cli(folder, "--no-finder-tags")
 
     assert result.code == 0
     assert result.model_loaded is False
     assert result.model.batch_sizes == []
 
 
+@requires_exiftool
+def test_cli_skips_files_that_already_have_an_xmp_rating(tmp_path):
+    folder = build_library(tmp_path)
+    rated = folder / "rated_elsewhere.jpg"
+    make_image(rated, level=10)
+    subprocess.run(
+        ["exiftool", "-overwrite_original", "-XMP:Rating=2", str(rated)],
+        capture_output=True,
+        check=True,
+    )
+
+    result = run_cli(folder, "--no-finder-tags")
+
+    assert result.code == 0
+    assert read_rating(rated) == "2"  # left exactly as it was
+    assert sum(result.model.batch_sizes) == len(LIBRARY)  # only the unrated ones
+
+
 def test_cli_force_rescores_everything(tmp_path):
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
-    run_cli(folder, db, "--no-finder-tags")
+    run_cli(folder, "--no-finder-tags")
 
-    result = run_cli(folder, db, "--no-finder-tags", "--force")
+    result = run_cli(folder, "--no-finder-tags", "--force")
 
     assert sum(result.model.batch_sizes) == len(
         LIBRARY
@@ -188,15 +202,14 @@ def test_cli_force_rescores_everything(tmp_path):
 
 def test_cli_dry_run_changes_nothing(tmp_path):
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
 
-    result = run_cli(folder, db, "--dry-run")
+    result = run_cli(folder, "--dry-run")
 
     assert result.code == 0
     assert sum(result.model.batch_sizes) == len(LIBRARY)  # it did score them...
     for name in LIBRARY:
         assert read_rating(folder / name) == "", name  # ...but wrote nothing
-    assert db_rows(db) == {}
+    assert rated_on_disk(folder) == {}
 
 
 @pytest.mark.parametrize("workers,batch", [(1, 1), (2, 3), (8, 16)])
@@ -204,11 +217,9 @@ def test_cli_gives_identical_results_for_any_worker_and_batch_settings(
     tmp_path, workers, batch
 ):
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
 
     run_cli(
         folder,
-        db,
         "--no-finder-tags",
         "--workers",
         str(workers),
@@ -216,7 +227,9 @@ def test_cli_gives_identical_results_for_any_worker_and_batch_settings(
         str(batch),
     )
 
-    assert db_rows(db) == {name: stars for name, (_, stars) in LIBRARY.items()}
+    assert rated_on_disk(folder) == {
+        name: stars for name, (_, stars) in LIBRARY.items()
+    }
 
 
 # --- Finder tags: only where the platform supports them ---
@@ -229,12 +242,13 @@ def test_cli_works_on_platforms_without_finder_tags(tmp_path):
     """Regression: on Linux every image used to fail because `xattr` does not exist."""
     assert finder_tags_supported() is False
     folder = build_library(tmp_path)
-    db = tmp_path / "t.db"
 
-    result = run_cli(folder, db)  # note: no --no-finder-tags
+    result = run_cli(folder)  # note: no --no-finder-tags
 
     assert result.code == 0
-    assert db_rows(db) == {name: stars for name, (_, stars) in LIBRARY.items()}
+    assert rated_on_disk(folder) == {
+        name: stars for name, (_, stars) in LIBRARY.items()
+    }
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Finder tags need macOS")
@@ -245,7 +259,7 @@ def test_cli_writes_finder_tags_and_keeps_the_users_own(tmp_path):
     write_score_tag(target, 5.5, existing_tags=["Vacation"])
     assert read_finder_tags(target) == ["Vacation", "5.5"]
 
-    run_cli(folder, tmp_path / "t.db")
+    run_cli(folder)
 
     tags = read_finder_tags(target)
     assert tags[0] == "Vacation"

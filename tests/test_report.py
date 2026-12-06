@@ -80,7 +80,7 @@ def test_bar_shows_something_for_any_non_empty_bucket_and_nothing_for_empty():
 def test_summary_reports_counts():
     out = render(print_summary, summary())
     assert "Scored" in out and "10" in out
-    assert "Skipped" in out and "already in database" in out
+    assert "Skipped" in out and "already rated" in out
     assert "Errors" in out
 
 

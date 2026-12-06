@@ -22,14 +22,12 @@ from rich.table import Table
 
 from image_classifier import __version__
 from image_classifier.classifier import Timings, get_device, load_model
-from image_classifier.database import (
-    DB_PATH,
-    is_processed,
-    make_connection,
-    rating_counts,
-)
 from image_classifier.logging_utils import LOG_PATH, log_error, setup_logger
-from image_classifier.metadata import check_exiftool, finder_tags_supported
+from image_classifier.metadata import (
+    check_exiftool,
+    finder_tags_supported,
+    read_ratings,
+)
 from image_classifier.processor import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_WORKERS,
@@ -79,8 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Score images and report the results without modifying any image "
-        "or the database",
+        help="Score images and report the results without modifying any image",
     )
     parser.add_argument(
         "--no-finder-tags",
@@ -101,13 +98,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Images scored per model call; lower it if you run out of memory "
         "(default: %(default)s)",
-    )
-    parser.add_argument(
-        "--db",
-        type=Path,
-        default=DB_PATH,
-        metavar="PATH",
-        help="SQLite cache of scored images (default: %(default)s)",
     )
     parser.add_argument(
         "--profile",
@@ -171,15 +161,12 @@ def _run(args: argparse.Namespace) -> int:
         )
         return EXIT_ERROR
 
-    if not args.dry_run:
-        check_exiftool()
+    check_exiftool()  # also needed in dry runs, to read existing ratings
     logger = setup_logger()
 
     _print_header()
     if args.dry_run:
-        console.print(
-            "[yellow]Dry run: no images or database rows will be written.[/yellow]"
-        )
+        console.print("[yellow]Dry run: no image files will be written.[/yellow]")
     console.print()
 
     # Work out what needs doing before paying for the model load: when
@@ -190,82 +177,80 @@ def _run(args: argparse.Namespace) -> int:
         err_console.print(f"[red]Error: cannot read folder {folder}: {exc}[/red]")
         return EXIT_ERROR
 
-    conn = make_connection(args.db)
-    processor: ImageProcessor | None = None
+    # Files that already carry a rating were scored before and are skipped.
+    prior = {} if args.force else read_ratings(images)
+    to_process = [p for p in images if p not in prior]
+    skipped = len(images) - len(to_process)
+    _print_scan_info(folder, len(images), skipped, len(to_process))
+
+    if not to_process:
+        console.print("[green]Nothing to do.[/green]")
+        print_summary(
+            console,
+            RunSummary(
+                scored=0,
+                skipped=skipped,
+                errors=0,
+                rating_counts=Counter(prior.values()),
+            ),
+            LOG_PATH,
+        )
+        return EXIT_OK
+
+    console.print(
+        "[dim]Note: On first run the model (~1.5 GB) will be downloaded to "
+        "~/.cache/huggingface.[/dim]"
+    )
     try:
-        to_process = (
-            images if args.force else [p for p in images if not is_processed(p, conn)]
+        with console.status("[bold blue]Loading aesthetic model...", spinner="dots"):
+            device = get_device()
+            model, preprocessor = load_model(device)
+    except Exception as exc:
+        err_console.print(
+            f"[red]Error: could not load the aesthetic model: "
+            f"{type(exc).__name__}: {exc}[/red]\n"
+            "[dim]The first run needs an internet connection to download the "
+            "model; interrupted downloads resume on the next attempt.[/dim]"
         )
-        skipped = len(images) - len(to_process)
-        _print_scan_info(folder, len(images), skipped, len(to_process))
+        return EXIT_ERROR
+    device_color = "green" if device.type != "cpu" else "yellow"
+    console.print(
+        f"✨ Model loaded on [{device_color}]{device.type.upper()}[/{device_color}]"
+    )
 
-        if not to_process:
-            console.print("[green]Nothing to do.[/green]")
-            print_summary(
-                console,
-                RunSummary(
-                    scored=0,
-                    skipped=skipped,
-                    errors=0,
-                    rating_counts=rating_counts(folder, conn),
-                ),
-                LOG_PATH,
-            )
-            return EXIT_OK
-
+    finder_tags = finder_tags_supported() and not args.no_finder_tags
+    if not finder_tags and not args.no_finder_tags and not args.dry_run:
         console.print(
-            "[dim]Note: On first run the model (~1.5 GB) will be downloaded to "
-            "~/.cache/huggingface.[/dim]"
+            "[dim]Finder tags need macOS; writing XMP star ratings only.[/dim]"
         )
-        try:
-            with console.status(
-                "[bold blue]Loading aesthetic model...", spinner="dots"
-            ):
-                device = get_device()
-                model, preprocessor = load_model(device)
-        except Exception as exc:
-            err_console.print(
-                f"[red]Error: could not load the aesthetic model: "
-                f"{type(exc).__name__}: {exc}[/red]\n"
-                "[dim]The first run needs an internet connection to download the "
-                "model; interrupted downloads resume on the next attempt.[/dim]"
-            )
-            return EXIT_ERROR
-        device_color = "green" if device.type != "cpu" else "yellow"
-        console.print(
-            f"✨ Model loaded on [{device_color}]{device.type.upper()}[/{device_color}]"
-        )
+    console.print()
 
-        finder_tags = finder_tags_supported() and not args.no_finder_tags
-        if not finder_tags and not args.no_finder_tags and not args.dry_run:
-            console.print(
-                "[dim]Finder tags need macOS; writing XMP star ratings only.[/dim]"
-            )
-        console.print()
-
-        processor = ImageProcessor(
-            model,
-            preprocessor,
-            device,
-            conn,
-            args.db,
-            workers=args.workers,
-            batch_size=args.batch_size,
-            write_finder_tags=finder_tags,
-            dry_run=args.dry_run,
-        )
-        return _process(
-            processor, to_process, folder, skipped, logger, args.dry_run, args.profile
-        )
-    finally:
-        # The processor swaps in a fresh connection if the old one died.
-        (processor.conn if processor else conn).close()
+    processor = ImageProcessor(
+        model,
+        preprocessor,
+        device,
+        workers=args.workers,
+        batch_size=args.batch_size,
+        write_finder_tags=finder_tags,
+        dry_run=args.dry_run,
+    )
+    return _process(
+        processor,
+        to_process,
+        images,
+        prior,
+        skipped,
+        logger,
+        args.dry_run,
+        args.profile,
+    )
 
 
 def _process(
     processor: ImageProcessor,
     to_process: list[Path],
-    folder: Path,
+    images: list[Path],
+    prior: dict[Path, int],
     skipped: int,
     logger: logging.Logger | None,
     dry_run: bool,
@@ -325,10 +310,7 @@ def _process(
         scored=scored,
         skipped=skipped,
         errors=errors,
-        # A dry run records nothing, so report only what this run scored.
-        rating_counts=(
-            run_ratings if dry_run else rating_counts(folder, processor.conn)
-        ),
+        rating_counts=_distribution(images, prior, run_ratings, dry_run),
         elapsed_s=elapsed,
         dry_run=dry_run,
         failures=failures[-_MAX_FAILURES_SHOWN:][::-1],
@@ -338,6 +320,18 @@ def _process(
     if profile:
         print_profile_summary(console, all_timings, elapsed)
     return EXIT_INTERRUPTED if interrupted else EXIT_OK
+
+
+def _distribution(
+    images: list[Path],
+    prior: dict[Path, int],
+    run_ratings: Counter[int],
+    dry_run: bool,
+) -> Counter[int]:
+    """Star-rating counts for the folder, read back from the files after the run."""
+    if dry_run:  # nothing was written: existing ratings plus what would be added
+        return Counter(prior.values()) + run_ratings
+    return Counter(read_ratings(images).values())
 
 
 if __name__ == "__main__":  # pragma: no cover

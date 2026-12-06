@@ -29,7 +29,6 @@ class Timings:
     load_ms: float = 0.0
     preprocess_ms: float = 0.0
     infer_ms: float = 0.0
-    upsert_ms: float = 0.0
     exiftool_ms: float = 0.0
     xattr_ms: float = 0.0
 
@@ -39,7 +38,6 @@ class Timings:
             self.load_ms
             + self.preprocess_ms
             + self.infer_ms
-            + self.upsert_ms
             + self.exiftool_ms
             + self.xattr_ms
         )

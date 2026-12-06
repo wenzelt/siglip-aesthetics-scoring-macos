@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -12,7 +11,6 @@ import torch
 import image_classifier.processor as processor_module
 from image_classifier import __version__
 from image_classifier.classifier import Timings
-from image_classifier.database import make_connection, upsert
 from image_classifier.main import build_parser, main
 from image_classifier.processor import (
     DEFAULT_BATCH_SIZE,
@@ -32,7 +30,6 @@ def cli(tmp_path, monkeypatch, capsys):
     model = FakeModel()
     env = SimpleNamespace(
         folder=folder,
-        db=tmp_path / "classify.db",
         model=model,
         load_model=MagicMock(return_value=(model, FakePreprocessor())),
         check_exiftool=MagicMock(),
@@ -44,6 +41,11 @@ def cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("image_classifier.main.load_model", env.load_model)
     monkeypatch.setattr("image_classifier.main.get_device", lambda: torch.device("cpu"))
     monkeypatch.setattr("image_classifier.main.check_exiftool", env.check_exiftool)
+    # Files "carry a rating" when the fake writer has stored one for them.
+    monkeypatch.setattr(
+        "image_classifier.main.read_ratings",
+        lambda paths: {p: env.ratings[p.name] for p in paths if p.name in env.ratings},
+    )
     monkeypatch.setattr("image_classifier.main.setup_logger", lambda: env.logger)
     monkeypatch.setattr(
         "image_classifier.main.finder_tags_supported", lambda: env.finder_tags
@@ -57,7 +59,7 @@ def cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(processor_module, "write_score_tag", lambda *a, **k: None)
 
     def run(*flags, target=None):
-        return main([str(target or folder), "--db", str(env.db), *flags])
+        return main([str(target or folder), *flags])
 
     env.run = run
     env.image = lambda name, level=149: make_image(folder / name, level=level)
@@ -94,13 +96,11 @@ def test_parser_accepts_every_option():
             "3",
             "--batch-size",
             "16",
-            "--db",
-            "x.db",
         ]
     )
     assert args.force and args.recursive and args.dry_run and args.profile
     assert args.no_finder_tags
-    assert (args.workers, args.batch_size, args.db) == (3, 16, Path("x.db"))
+    assert (args.workers, args.batch_size) == (3, 16)
 
 
 @pytest.mark.parametrize(
@@ -172,23 +172,19 @@ def test_main_checks_for_exiftool_before_doing_anything(cli):
     cli.check_exiftool.assert_called_once()
 
 
-def test_main_skips_already_scored_images(cli):
-    img = cli.image("photo.jpg")
-    conn = make_connection(cli.db)
-    upsert(img, 7.0, 4, conn)
-    conn.close()
+def test_main_skips_images_that_already_have_a_rating_tag(cli):
+    cli.image("photo.jpg")
+    cli.ratings["photo.jpg"] = 4  # rated earlier, e.g. by this tool or by hand
     cli.image("new.jpg")
 
     cli.run()
 
-    assert cli.ratings == {"new.jpg": 3}
+    assert cli.ratings == {"photo.jpg": 4, "new.jpg": 3}
 
 
-def test_main_with_everything_scored_never_loads_the_model(cli):
-    img = cli.image("photo.jpg")
-    conn = make_connection(cli.db)
-    upsert(img, 7.0, 4, conn)
-    conn.close()
+def test_main_with_everything_rated_never_loads_the_model(cli):
+    cli.image("photo.jpg")
+    cli.ratings["photo.jpg"] = 4
 
     assert cli.run() == 0
 
@@ -201,20 +197,13 @@ def test_main_with_an_empty_folder_exits_cleanly_without_the_model(cli):
     cli.load_model.assert_not_called()
 
 
-def test_main_force_rescores_already_processed_images(cli):
-    img = cli.image("photo.jpg")
-    conn = make_connection(cli.db)
-    upsert(img, 1.0, 1, conn)
-    conn.close()
+def test_main_force_rescores_already_rated_images(cli):
+    cli.image("photo.jpg")
+    cli.ratings["photo.jpg"] = 1
 
     cli.run("--force")
 
     assert cli.ratings == {"photo.jpg": 3}
-    conn = make_connection(cli.db)
-    try:
-        assert conn.execute("SELECT rating FROM images").fetchone()[0] == 3
-    finally:
-        conn.close()
 
 
 def test_main_is_not_recursive_unless_asked(cli):
@@ -262,18 +251,14 @@ def test_main_counts_and_logs_errors_without_crashing(cli):
     assert "bad.jpg" in out
 
 
-def test_main_records_failures_so_they_are_retried_next_time(cli):
+def test_main_retries_failed_images_next_time(cli):
     (cli.folder / "bad.jpg").write_bytes(b"not a jpeg")
     cli.run()
-    conn = sqlite3.connect(cli.db)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM failures").fetchone()[0] == 1
-    finally:
-        conn.close()
+    assert "bad.jpg" not in cli.ratings  # no rating was written, so not "done"
 
     cli.load_model.reset_mock()
     cli.run()
-    cli.load_model.assert_called_once()  # a failed image is not "done"
+    cli.load_model.assert_called_once()
 
 
 def test_main_caps_the_failure_list(cli):
@@ -309,41 +294,25 @@ def test_main_ctrl_c_while_loading_the_model_exits_cleanly(cli, monkeypatch):
     """The model download is the longest wait; Ctrl+C there must not dump a traceback."""
     cli.image("a.jpg")
     cli.load_model.side_effect = KeyboardInterrupt
-    connections = []
-    real = make_connection
-
-    def tracking(path):
-        conn = real(path)
-        connections.append(conn)
-        return conn
-
-    monkeypatch.setattr("image_classifier.main.make_connection", tracking)
 
     assert cli.run() == 130
 
     assert "Interrupted" in output(cli)
-    with pytest.raises(sqlite3.ProgrammingError):
-        connections[0].execute("SELECT 1")  # connection was still closed
 
 
 # --- dry run ---
 
 
-def test_main_dry_run_writes_nothing_and_does_not_need_exiftool(cli):
+def test_main_dry_run_writes_nothing(cli):
     cli.image("a.jpg")
 
     assert cli.run("--dry-run") == 0
 
-    cli.check_exiftool.assert_not_called()
+    cli.check_exiftool.assert_called_once()  # needed to read existing ratings
     assert cli.ratings == {}
     out = output(cli)
     assert "Dry run" in out
     assert "Would score" in out
-    conn = sqlite3.connect(cli.db)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM images").fetchone()[0] == 0
-    finally:
-        conn.close()
 
 
 # --- processor wiring ---
@@ -409,45 +378,6 @@ def test_main_without_profile_flag_prints_no_timing_table(cli):
     cli.image("a.jpg")
     cli.run()
     assert "Timing Profile" not in output(cli)
-
-
-# --- resource handling ---
-
-
-def test_main_closes_the_database_connection(cli, monkeypatch):
-    cli.image("a.jpg")
-    connections = []
-    real = make_connection
-
-    def tracking(path):
-        conn = real(path)
-        connections.append(conn)
-        return conn
-
-    monkeypatch.setattr("image_classifier.main.make_connection", tracking)
-    cli.run()
-
-    assert connections
-    with pytest.raises(sqlite3.ProgrammingError):
-        connections[0].execute("SELECT 1")  # closed
-
-
-def test_main_closes_the_connection_when_the_model_fails_to_load(cli, monkeypatch):
-    cli.image("a.jpg")
-    cli.load_model.side_effect = RuntimeError("no model")
-    connections = []
-    real = make_connection
-
-    def tracking(path):
-        conn = real(path)
-        connections.append(conn)
-        return conn
-
-    monkeypatch.setattr("image_classifier.main.make_connection", tracking)
-    cli.run()
-
-    with pytest.raises(sqlite3.ProgrammingError):
-        connections[0].execute("SELECT 1")
 
 
 def test_failed_image_outcomes_from_the_processor_are_counted(cli, monkeypatch):
